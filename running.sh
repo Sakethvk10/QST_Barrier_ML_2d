@@ -3,17 +3,24 @@ set -eo pipefail
 
 SRC="qst_barrier_2d.c my_mkl_malloc.c"
 BIN="qst_barrier_2d"
-INPUT_FILE="${1:-input.in}"       # Default input file, or pass via command line
+INPUT_FILE="${1:-input.in}"
 
-HEIGHT_SEQ="1 2 3 4 5 6 7 8 9 10" 
-WIDTH_SEQ="1 2 3 4 5 6 7 8 9 10" 
+RESULTS_DIR="${RESULTS_DIR:-results}"
+TEMP_RUN_DIR="${TEMP_RUN_DIR:-temp_run_data}"
+
+RUNS=${RUNS:-2}      # Number of concurrent independent tasks
+SPLITS=${SPLITS:-2}  # MPI Ranks per task
+NP=$(( RUNS * SPLITS ))
+
+HEIGHT_SEQ="1 2 3 4 5 6 7 8 9 10"
+WIDTH_SEQ="1 2 3 4 5 6 7 8 9 10"
+
+# HEIGHT_SEQ="3"
+# WIDTH_SEQ="4"
 
 export MKL_NUM_THREADS=1
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
-
-RESULTS_DIR="${RESULTS_DIR:-results}"
-TEMP_RUN_DIR="${TEMP_RUN_DIR:-temp_run_data}"
 
 TOTAL_CORES=$(grep -c ^processor /proc/cpuinfo 2>/dev/null || nproc 2>/dev/null || echo 20)
 
@@ -38,8 +45,6 @@ mkdir -p "$RESULTS_DIR"
 mkdir -p "$TEMP_RUN_DIR"
 
 COMPILER=$(command -v mpicc || echo "gcc")
-echo "==> Compiling source files using $COMPILER..."
-
 $COMPILER -O3 -march=native -ffast-math $SRC \
   -lmkl_intel_lp64 -lmkl_sequential -lmkl_core \
   -lpthread -lm -ldl \
@@ -49,18 +54,8 @@ BASE_DIR="$PWD"
 ABS_BIN="${BASE_DIR}/${BIN}"
 
 ny=$(grep -iE "^[[:space:]]*Ny" "$INPUT_FILE" | grep -oE "[0-9]+" | head -n 1)
-if [ -z "$ny" ]; then
-    echo "Warning: Ny not found in $INPUT_FILE."
-    exit 1
-fi
-
-let "ny--"
-
-iran_value=$(grep -iE "^[[:space:]]*iran" "$INPUT_FILE" | grep -oE "[0-9]+" | head -n 1
-if [ -z "$iran_value" ]; then
-    echo "Warning: iran not found in $INPUT_FILE."
-    exit 1
-fi
+((ny--))
+iran_value=$(grep -iE "^[[:space:]]*iran" "$INPUT_FILE" | grep -oE "[0-9]+" | head -n 1)
 
 for bh in $HEIGHT_SEQ; do
     for bw in $WIDTH_SEQ; do
