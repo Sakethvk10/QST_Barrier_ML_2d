@@ -603,7 +603,7 @@ bool is_barrier_site(int i, L_Parameters lat, H_Parameters ham)
     {
         int center = (lat.Nx + lat.Ny) / 2;
         double distance_from_antidiagonal = fabs((x + y) - center) / sqrt(2.0);
-        return fabs((ham.barrier_width / 2.0) - distance_from_antidiagonal) > 0.1;
+        return distance_from_antidiagonal <= (ham.barrier_width / 2.0);
     }
     case HEAVY_HEX_LATTICE:
     {
@@ -834,9 +834,19 @@ double get_ave_coupling(double *J)
 }
 
 void compute_gradients(double *grad, double *J_val, int N_couplings, double delta_J, H_Parameters ham_params, L_Parameters lat_params, MC_Parameters mc_params, bool inversion, double *H, double *eigenv, double *eigenvec, double *psi_0, MKL_Complex16 *psi_target, double eval_time, ULI size_hilb) {
+    int taskid = 0;
+    int numtasks = 1;
+
+    #ifdef MPI_VERSION
+        MPI_Comm_rank(MPI_COMM_WORLD, &taskid);
+        MPI_Comm_size(MPI_COMM_WORLD, &numtasks);
+    #endif
 
     for (int k = 0; k < N_couplings; k++) {
-        // reallocating to prevent threads from interfering with each other
+        grad[k] = 0.0;
+    }
+
+    for (int k = taskid; k < N_couplings; k += numtasks) {
         double *J_temp = (double *)mkl_malloc(N_couplings * sizeof(double), 64);
         double *H_loc = (double *)mkl_malloc(size_hilb * size_hilb * sizeof(double), 64);
         double *eigenv_loc = (double *)mkl_malloc(size_hilb * sizeof(double), 64);
@@ -846,15 +856,15 @@ void compute_gradients(double *grad, double *J_val, int N_couplings, double delt
         H_Parameters local_ham_params = ham_params;
 
         double original_J = J_temp[k];
+
         J_temp[k] = original_J + delta_J;
         local_ham_params.J_val = J_temp;
-
         build_hamiltonian(H_loc, J_temp, local_ham_params, lat_params, inversion, N_couplings);
         diagonalize_symmetric(H_loc, eigenv_loc, eigenvec_loc, size_hilb, true);
 
         double prob_plus[2];
         comp_dynamics(prob_plus, NULL, eigenvec_loc, eigenv_loc, psi_0, psi_target, eval_time, size_hilb);
-        double E_plus = (1.0 - prob_plus[1]) * size_hilb;
+        double loss_plus = loss_function(prob_plus[1]) + compute_coupling_penalty(J_temp, N_couplings, ham_params, mc_params);
 
         J_temp[k] = original_J - delta_J;
         build_hamiltonian(H_loc, J_temp, local_ham_params, lat_params, inversion, N_couplings);
@@ -862,9 +872,9 @@ void compute_gradients(double *grad, double *J_val, int N_couplings, double delt
 
         double prob_minus[2];
         comp_dynamics(prob_minus, NULL, eigenvec_loc, eigenv_loc, psi_0, psi_target, eval_time, size_hilb);
-        double E_minus = (1.0 - prob_minus[1]) * size_hilb;
+        double loss_minus = loss_function(prob_minus[1]) + compute_coupling_penalty(J_temp, N_couplings, ham_params, mc_params);
 
-        grad[k] = (E_plus - E_minus) / (2.0 * delta_J);
+        grad[k] = (loss_plus - loss_minus) / (2.0 * delta_J);
 
         SAFE_MKL_FREE(J_temp);
         SAFE_MKL_FREE(H_loc);
