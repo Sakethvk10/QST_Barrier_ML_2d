@@ -141,6 +141,9 @@ int main(int argc, char *argv[])
     double delta_J = 1e-5;
     int stagnant_steps = 0;
     double improve_tol = 1e-6;
+    int steps_since_best = 0;
+    const int early_stop_patience = 2500;
+    const int increasingly_early_stop_patience = 7500;
 
     FILE *ffid_log = NULL;
     if (taskid == 0) {
@@ -169,8 +172,18 @@ int main(int argc, char *argv[])
             best_fidelity = current_fidelity;
             cblas_dcopy(N_couplings, J_val, 1, J_best, 1);
             stagnant_steps = 0;
+            steps_since_best = 0;
         } else {
             stagnant_steps++;
+            steps_since_best++;
+        }
+
+        if ((steps_since_best >= early_stop_patience && best_fidelity > 0.95) || steps_since_best >= increasingly_early_stop_patience) {
+            if (taskid == 0 && progress_bar_enabled) {
+                fprintf(stderr, "\nEarly stopping at epoch %d (no best_loss improvement for %d epochs).\n",
+                        step + 1, steps_since_best);
+            }
+            break;
         }
 
         // --- TERMINAL PROGRESS BAR ---
