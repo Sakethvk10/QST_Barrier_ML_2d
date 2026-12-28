@@ -126,7 +126,7 @@ int main(int argc, char *argv[])
         #endif
     }
 
-    vdRngUniform(VSL_RNG_METHOD_UNIFORM_STD, stream_d, N_couplings, J_val, 0.0, 1.0);
+    vdRngUniform(VSL_RNG_METHOD_UNIFORM_STD, stream_d, N_couplings, J_val, ham_params.Jmin, ham_params.Jmax);
     init_quantum_states(Bell, size_hilb, psi_0, psi_target);
 
     double *prob_sites = malloc_1d_double(size_hilb * t_params.n_t_slices);
@@ -137,6 +137,7 @@ int main(int argc, char *argv[])
     adam_state.t = 0;
 
     double best_loss = 1e9;
+    double best_fidelity = 0.0;
     double delta_J = 1e-5;
 
     FILE *ffid_log = NULL;
@@ -163,6 +164,7 @@ int main(int argc, char *argv[])
 
         if (current_loss < best_loss) {
             best_loss = current_loss;
+            best_fidelity = current_fidelity;
             cblas_dcopy(N_couplings, J_val, 1, J_best, 1);
         }
 
@@ -212,7 +214,7 @@ int main(int argc, char *argv[])
 
         // ADAM STEP (Rank 0 updates)
         if (taskid == 0) {
-            adam_step(J_val, grad, &adam_state, &adam_params, N_couplings);
+            adam_step(J_val, grad, &adam_state, &adam_params, N_couplings, ham_params.Jmin, ham_params.Jmax);
             for (int i = 0; i < N_couplings; i++) {
                 if (J_val[i] < ham_params.Jmin) J_val[i] = ham_params.Jmin;
                 if (J_val[i] > ham_params.Jmax) J_val[i] = ham_params.Jmax;
@@ -235,9 +237,6 @@ int main(int argc, char *argv[])
 
     double final_probs[2];
     comp_dynamics(final_probs, prob_sites, eigenvec, eigenv, psi_0, psi_target, eval_time, size_hilb);
-    
-    // Updated to match unscaled loss definition
-    double best_fidelity = loss_function(best_loss);
 
     if (taskid == 0) {
         open_output_file(ham_params, lat_params, mc_params, inversion, realization, opt_time, use_heavy_hex, &fpout);
@@ -842,52 +841,70 @@ void compute_gradients(double *grad, double *J_val, int N_couplings, double delt
         MPI_Comm_size(MPI_COMM_WORLD, &numtasks);
     #endif
 
-    for (int k = 0; k < N_couplings; k++) {
-        grad[k] = 0.0;
+    double *J_temp = (double *)mkl_malloc(N_couplings * sizeof(double), 64);
+    double *H_loc = (double *)mkl_malloc(size_hilb * size_hilb * sizeof(double), 64);
+    double *eigenv_loc = (double *)mkl_malloc(size_hilb * sizeof(double), 64);
+    double *eigenvec_loc = (double *)mkl_malloc(size_hilb * size_hilb * sizeof(double), 64);
+
+    if (!J_temp || !H_loc || !eigenv_loc || !eigenvec_loc) {
+        fprintf(stderr, "Error allocating memory in compute_gradients()\n");
+        exit(EXIT_FAILURE);
     }
 
-    for (int k = taskid; k < N_couplings; k += numtasks) {
-        double *J_temp = (double *)mkl_malloc(N_couplings * sizeof(double), 64);
-        double *H_loc = (double *)mkl_malloc(size_hilb * size_hilb * sizeof(double), 64);
-        double *eigenv_loc = (double *)mkl_malloc(size_hilb * sizeof(double), 64);
-        double *eigenvec_loc = (double *)mkl_malloc(size_hilb * size_hilb * sizeof(double), 64);
+    for (int k = 0; k < N_couplings; k++) {
+        
 
         cblas_dcopy(N_couplings, J_val, 1, J_temp, 1);
         H_Parameters local_ham_params = ham_params;
 
         double original_J = J_temp[k];
 
-        J_temp[k] = original_J + delta_J;
-        local_ham_params.J_val = J_temp;
-        build_hamiltonian(H_loc, J_temp, local_ham_params, lat_params, inversion, N_couplings);
-        diagonalize_symmetric(H_loc, eigenv_loc, eigenvec_loc, size_hilb, true);
-
+        if(original_J + delta_J > ham_params.Jmax) J_temp[k] = ham_params.Jmax;
+        else{
+            J_temp[k] = original_J + delta_J;
+            J_temp[k] = original_J + delta_J;
+            local_ham_params.J_val = J_temp;
+            build_hamiltonian(H_loc, J_temp, local_ham_params, lat_params, inversion, N_couplings);
+            diagonalize_symmetric(H_loc, eigenv_loc, eigenvec_loc, size_hilb, true);
+        }
         double prob_plus[2];
         comp_dynamics(prob_plus, NULL, eigenvec_loc, eigenv_loc, psi_0, psi_target, eval_time, size_hilb);
         double loss_plus = loss_function(prob_plus[1]) + compute_coupling_penalty(J_temp, N_couplings, ham_params, mc_params);
 
-        J_temp[k] = original_J - delta_J;
-        build_hamiltonian(H_loc, J_temp, local_ham_params, lat_params, inversion, N_couplings);
-        diagonalize_symmetric(H_loc, eigenv_loc, eigenvec_loc, size_hilb, true);
-
+        if(original_J - delta_J < ham_params.Jmin) J_temp[k] = ham_params.Jmin;
+        else{
+            J_temp[k] = original_J - delta_J;
+            build_hamiltonian(H_loc, J_temp, local_ham_params, lat_params, inversion, N_couplings);
+            diagonalize_symmetric(H_loc, eigenv_loc, eigenvec_loc, size_hilb, true);
+        }
         double prob_minus[2];
         comp_dynamics(prob_minus, NULL, eigenvec_loc, eigenv_loc, psi_0, psi_target, eval_time, size_hilb);
         double loss_minus = loss_function(prob_minus[1]) + compute_coupling_penalty(J_temp, N_couplings, ham_params, mc_params);
 
         grad[k] = (loss_plus - loss_minus) / (2.0 * delta_J);
 
-        SAFE_MKL_FREE(J_temp);
-        SAFE_MKL_FREE(H_loc);
-        SAFE_MKL_FREE(eigenv_loc);
-        SAFE_MKL_FREE(eigenvec_loc);
+        
     }
+
+    #ifdef MPI_VERSION
+        MPI_Allreduce(MPI_IN_PLACE, grad, N_couplings,MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+
+        for (int i = 0; i < N_couplings; i++) {
+            grad[i] /= numtasks;
+        }
+    #endif
+
+    SAFE_MKL_FREE(J_temp);
+    SAFE_MKL_FREE(H_loc);
+    SAFE_MKL_FREE(eigenv_loc);
+    SAFE_MKL_FREE(eigenvec_loc);
 }
 
-void adam_step(double *J_val, const double *grad, Adam_State *state, Adam_Parameters *adam, int N_couplings) {
+void adam_step(double *J_val, const double *grad, Adam_State *state, Adam_Parameters *adam, int N_couplings, double Jmin, double Jmax) {
     state->t++;
     double beta1_t = pow(adam->beta1, state->t);
     double beta2_t = pow(adam->beta2, state->t);
-    double eps = 1e-8;
+    double eps = 1e-9;
 
     for (int i = 0; i < N_couplings; i++) {
         state->m[i] = adam->beta1 * state->m[i] + (1.0 - adam->beta1) * grad[i];
@@ -897,6 +914,12 @@ void adam_step(double *J_val, const double *grad, Adam_State *state, Adam_Parame
         double v_hat = state->v[i] / (1.0 - beta2_t);
 
         J_val[i] -= adam->alpha * m_hat / (sqrt(v_hat) + eps);
+
+        if (J_val[i] < Jmin){
+            J_val[i] = Jmin;
+        }else if (J_val[i] > Jmax){
+            J_val[i] = Jmax;
+        }
     }
 }
 
