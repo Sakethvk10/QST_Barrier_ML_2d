@@ -139,6 +139,8 @@ int main(int argc, char *argv[])
     double best_loss = 1e9;
     double best_fidelity = 0.0;
     double delta_J = 1e-5;
+    int stagnant_steps = 0;
+    double improve_tol = 1e-6;
 
     FILE *ffid_log = NULL;
     if (taskid == 0) {
@@ -162,10 +164,13 @@ int main(int argc, char *argv[])
         double penalty = compute_coupling_penalty(J_val, N_couplings, ham_params, mc_params);
         double current_loss = infidelity + penalty;
 
-        if (current_loss < best_loss) {
+        if (current_loss < best_loss - improve_tol) {
             best_loss = current_loss;
             best_fidelity = current_fidelity;
             cblas_dcopy(N_couplings, J_val, 1, J_best, 1);
+            stagnant_steps = 0;
+        } else {
+            stagnant_steps++;
         }
 
         // --- TERMINAL PROGRESS BAR ---
@@ -202,6 +207,33 @@ int main(int argc, char *argv[])
 
                 if (tty) fclose(tty);
             }
+        }
+
+        bool did_kick = false;
+        if (stagnant_steps >= 500) {
+            did_kick = true;
+            stagnant_steps = 0;
+
+            if (taskid == 0) {
+                double kick_size = 0.25 * (ham_params.Jmax - ham_params.Jmin);
+                for (int i = 0; i < N_couplings; i++) {
+                    double r = ((double)rand() / RAND_MAX) * 2.0 - 1.0;
+                    J_val[i] = J_best[i] + r * kick_size;
+                    if (J_val[i] < ham_params.Jmin) J_val[i] = ham_params.Jmin;
+                    if (J_val[i] > ham_params.Jmax) J_val[i] = ham_params.Jmax;
+                    adam_state.m[i] = 0.0;
+                    adam_state.v[i] = 0.0;
+                }
+                adam_state.t = 0;
+            }
+
+            #ifdef MPI_VERSION
+                MPI_Bcast(J_val, N_couplings, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+            #endif
+        }
+
+        if (did_kick) {
+            continue; // skip gradient/Adam for this step; evaluate the kicked J_val next epoch
         }
 
         // Compute local gradients
