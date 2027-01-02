@@ -142,8 +142,6 @@ int main(int argc, char *argv[])
     int stagnant_steps = 0;
     double improve_tol = 1e-6;
     int steps_since_best = 0;
-    const int early_stop_patience = 2500;
-    const int increasingly_early_stop_patience = 7500;
 
     FILE *ffid_log = NULL;
     if (taskid == 0) {
@@ -165,25 +163,15 @@ int main(int argc, char *argv[])
         double current_fidelity = prob_ini_fin[1];
         double infidelity = loss_function(current_fidelity);
         double penalty = compute_coupling_penalty(J_val, N_couplings, ham_params, mc_params);
-        double current_loss = infidelity + penalty;
+        double current_loss = infidelity; // + penalty;
 
         if (current_loss < best_loss - improve_tol) {
             best_loss = current_loss;
             best_fidelity = current_fidelity;
             cblas_dcopy(N_couplings, J_val, 1, J_best, 1);
             stagnant_steps = 0;
-            steps_since_best = 0;
         } else {
             stagnant_steps++;
-            steps_since_best++;
-        }
-
-        if ((steps_since_best >= early_stop_patience && best_fidelity > 0.95) || steps_since_best >= increasingly_early_stop_patience) {
-            if (taskid == 0 && progress_bar_enabled) {
-                fprintf(stderr, "\nEarly stopping at epoch %d (no best_loss improvement for %d epochs).\n",
-                        step + 1, steps_since_best);
-            }
-            break;
         }
 
         // --- TERMINAL PROGRESS BAR ---
@@ -223,15 +211,19 @@ int main(int argc, char *argv[])
         }
 
         bool did_kick = false;
+        static int kick_count = 0;
         if (stagnant_steps >= 500) {
             did_kick = true;
             stagnant_steps = 0;
+            kick_count++;
 
             if (taskid == 0) {
-                double kick_size = 0.25 * (ham_params.Jmax - ham_params.Jmin);
+                double decay = 1.0 / (1.0 + 0.15 * kick_count);
+                double kick_size = 0.35 * decay * (ham_params.Jmax - ham_params.Jmin);
                 for (int i = 0; i < N_couplings; i++) {
                     double r = ((double)rand() / RAND_MAX) * 2.0 - 1.0;
-                    J_val[i] = J_best[i] + r * kick_size;
+                    double base_J = (kick_count % 3 == 0) ? J_best[i] : J_val[i];
+                    J_val[i] = base_J + r * kick_size;
                     if (J_val[i] < ham_params.Jmin) J_val[i] = ham_params.Jmin;
                     if (J_val[i] > ham_params.Jmax) J_val[i] = ham_params.Jmax;
                     adam_state.m[i] = 0.0;
@@ -896,17 +888,16 @@ void compute_gradients(double *grad, double *J_val, int N_couplings, double delt
         exit(EXIT_FAILURE);
     }
 
-    for (int k = 0; k < N_couplings; k++) {
-        
+    memset(grad, 0, N_couplings * sizeof(double));
 
+    for (int k = taskid; k < N_couplings; k += numtasks) {
         cblas_dcopy(N_couplings, J_val, 1, J_temp, 1);
         H_Parameters local_ham_params = ham_params;
-
         double original_J = J_temp[k];
 
-        if(original_J + delta_J > ham_params.Jmax) J_temp[k] = ham_params.Jmax;
-        else{
-            J_temp[k] = original_J + delta_J;
+        if (original_J + delta_J > ham_params.Jmax) {
+            J_temp[k] = ham_params.Jmax;
+        } else {
             J_temp[k] = original_J + delta_J;
             local_ham_params.J_val = J_temp;
             build_hamiltonian(H_loc, J_temp, local_ham_params, lat_params, inversion, N_couplings);
@@ -916,9 +907,11 @@ void compute_gradients(double *grad, double *J_val, int N_couplings, double delt
         comp_dynamics(prob_plus, NULL, eigenvec_loc, eigenv_loc, psi_0, psi_target, eval_time, size_hilb);
         double loss_plus = loss_function(prob_plus[1]) + compute_coupling_penalty(J_temp, N_couplings, ham_params, mc_params);
 
-        if(original_J - delta_J < ham_params.Jmin) J_temp[k] = ham_params.Jmin;
-        else{
+        if (original_J - delta_J < ham_params.Jmin) {
+            J_temp[k] = ham_params.Jmin;
+        } else {
             J_temp[k] = original_J - delta_J;
+            local_ham_params.J_val = J_temp;
             build_hamiltonian(H_loc, J_temp, local_ham_params, lat_params, inversion, N_couplings);
             diagonalize_symmetric(H_loc, eigenv_loc, eigenvec_loc, size_hilb, true);
         }
@@ -927,16 +920,10 @@ void compute_gradients(double *grad, double *J_val, int N_couplings, double delt
         double loss_minus = loss_function(prob_minus[1]) + compute_coupling_penalty(J_temp, N_couplings, ham_params, mc_params);
 
         grad[k] = (loss_plus - loss_minus) / (2.0 * delta_J);
-
-        
     }
 
     #ifdef MPI_VERSION
         MPI_Allreduce(MPI_IN_PLACE, grad, N_couplings,MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-
-        for (int i = 0; i < N_couplings; i++) {
-            grad[i] /= numtasks;
-        }
     #endif
 
     SAFE_MKL_FREE(J_temp);
@@ -968,7 +955,7 @@ void adam_step(double *J_val, const double *grad, Adam_State *state, Adam_Parame
     }
 }
 
-void comp_dynamics(double *prob_ini_fin, double *prob_sites, double *eigenvec, double *eigenv, double *psi_0, MKL_Complex16 *psi_target, double time, ULI size_hilb)
+void comp_dynamics(double * restrict prob_ini_fin, double * restrict prob_sites, double * restrict eigenvec, double * restrict eigenv, double * restrict psi_0, MKL_Complex16 * restrict psi_target, double time, ULI size_hilb)
 {
     int N = (int) size_hilb;
     const int STACK_LIMIT = 64;
@@ -981,53 +968,45 @@ void comp_dynamics(double *prob_ini_fin, double *prob_sites, double *eigenvec, d
     double psi_t_real_stack[STACK_LIMIT];
     double psi_t_imag_stack[STACK_LIMIT];
 
-    if (N <= STACK_LIMIT) {
-        c_k = c_k_stack;
-        psi_t_real = psi_t_real_stack;
-        psi_t_imag = psi_t_imag_stack;
-    } else {
-        c_k = (double*) malloc(N * sizeof(double));
-        psi_t_real = (double*) malloc(N * sizeof(double));
-        psi_t_imag = (double*) malloc(N * sizeof(double));
+    c_k        = (N <= STACK_LIMIT) ? c_k_stack        : (double *)malloc(N * sizeof(double));
+    psi_t_real = (N <= STACK_LIMIT) ? psi_t_real_stack : (double *)malloc(N * sizeof(double));
+    psi_t_imag = (N <= STACK_LIMIT) ? psi_t_imag_stack : (double *)malloc(N * sizeof(double));
 
-        if (!c_k || !psi_t_real || !psi_t_imag) {
-            fprintf(stderr, "Allocation failed in comp_dynamics for N=%d\n", N);
-            exit(EXIT_FAILURE);
-        }
+    if (!c_k || !psi_t_real || !psi_t_imag) {
+        fprintf(stderr, "Allocation failed in comp_dynamics for N=%d\n", N);
+        exit(EXIT_FAILURE);
     }
+
+    cblas_dgemv(CblasColMajor, CblasTrans, N, N, 1.0, eigenvec, N, psi_0, 1, 0.0, c_k, 1);
+
+    memset(psi_t_real, 0, N * sizeof(double));
+    memset(psi_t_imag, 0, N * sizeof(double));
 
     for (int k = 0; k < N; k++) {
-        double sum = 0.0;
-        for (int j = 0; j < N; j++) {
-            if (psi_0[j] != 0.0) {
-                sum += eigenvec[j + k * N] * psi_0[j];
-            }
+       double ck = c_k[k];
+        if (ck == 0.0) continue; // skip states with zero overlap
+
+        double phase  = -eigenv[k] * time;
+        double re_fac = ck * cos(phase);
+        double im_fac = ck * sin(phase);
+        const double *vec_k = &eigenvec[k * N];
+
+        for (int i = 0; i < N; i++) {
+            double v = vec_k[i];
+            psi_t_real[i] += v * re_fac;
+            psi_t_imag[i] += v * im_fac;
         }
-        c_k[k] = sum;
     }
 
-    for (int i = 0; i < N; i++) {
-        double real_i = 0.0;
-        double imag_i = 0.0;
-        for (int k = 0; k < N; k++) {
-            double phase = -eigenv[k] * time;
-            double coeff = eigenvec[i + k * N] * c_k[k];
-            real_i += coeff * cos(phase);
-            imag_i += coeff * sin(phase);
-        }
-        psi_t_real[i] = real_i;
-        psi_t_imag[i] = imag_i;
-
-        if (prob_sites) {
-            prob_sites[i] = real_i * real_i + imag_i * imag_i;
-        }
-    }
     double overlap_real = 0.0;
     double overlap_imag = 0.0;
 
     for (int i = 0; i < N; i++) {
         double a_r = psi_t_real[i];
         double a_i = psi_t_imag[i];
+
+        if (prob_sites) prob_sites[i] = a_r * a_r + a_i * a_i;
+
         double b_r = psi_target[i].real;
         double b_i = psi_target[i].imag;
 
@@ -1038,11 +1017,7 @@ void comp_dynamics(double *prob_ini_fin, double *prob_sites, double *eigenvec, d
     double fidelity = overlap_real * overlap_real + overlap_imag * overlap_imag;
 
     if (prob_ini_fin) {
-        double initial_prob = 0.0;
-        for (int i = 0; i < N; i++) {
-            initial_prob += psi_0[i] * psi_0[i];
-        }
-        prob_ini_fin[0] = initial_prob;
+        prob_ini_fin[0] = cblas_ddot(N, psi_0, 1, psi_0, 1);
         prob_ini_fin[1] = fidelity;
     }
 
