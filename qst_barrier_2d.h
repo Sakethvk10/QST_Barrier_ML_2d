@@ -175,6 +175,6 @@ static inline void mkl_safe_free_ptr(void **ptr);
 static inline void safe_free_ptr(void **ptr);
 
 /* prototypes of the dynamics */
-void comp_dynamics(double *prob_ini_fin, double *prob_sites, double *eigenvec, double *eigenv, double *psi_0, MKL_Complex16 *psi_target, double time, ULI size_hilb);
+void comp_dynamics(double * restrict prob_ini_fin, double * restrict prob_sites, double * restrict eigenvec, double * restrict eigenv, double * restrict psi_0, MKL_Complex16 * restrict psi_target, double time, ULI size_hilb);
 void compute_gradients(double *grad, double *J_val, int N_couplings, double delta_J,H_Parameters ham_params, L_Parameters lat_params, MC_Parameters mc_params, bool inversion, double *H, double *eigenv, double *eigenvec, double *psi_0, MKL_Complex16 *psi_target, double eval_time, ULI size_hilb);
 void adam_step(double *J_val, const double *grad, Adam_State *state, Adam_Parameters *adam, int N_couplings, double Jmin, double Jmax);
